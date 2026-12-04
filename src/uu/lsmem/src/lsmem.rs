@@ -107,6 +107,19 @@ impl Column {
         self != Column::Range
     }
 
+    /// Minimum table column width matching libsmartcols 2.42 (non-TTY).
+    fn get_min_width(self, noheadings: bool) -> usize {
+        if noheadings {
+            if self == Column::Size {
+                5
+            } else {
+                0
+            }
+        } else {
+            self.get_name().len()
+        }
+    }
+
     fn get_help(self) -> &'static str {
         match self {
             Column::Range => "start and end address of the memory range",
@@ -573,9 +586,9 @@ fn print_table(lsmem: &Lsmem, opts: &Options) {
     let table_rows = create_table_rows(lsmem, opts);
     let mut col_widths = vec![0; opts.columns.len()];
 
-    // Initialize column widths from header names.
+    // Initialize column widths from headers (or SIZE's hint when --noheadings).
     for (i, &column) in opts.columns.iter().enumerate() {
-        col_widths[i] = column.get_name().len();
+        col_widths[i] = column.get_min_width(opts.noheadings);
     }
 
     // Calculate minimum column widths based on the actual data
