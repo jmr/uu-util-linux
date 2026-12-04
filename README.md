@@ -18,7 +18,7 @@ First, reimplement the most important tools from util-linux:
 - [ ] `lscpu`: Shows CPU architecture information. (started)
 - [ ] `lsipc`: Lists IPC facilities. (started)
 - [ ] `lslocks`: Lists system locks. (started)
-- [ ] `lsmem`: Lists memory ranges and status. (started)
+- [x] `lsmem`: Lists memory ranges and status.
 - [ ] `lsns`: Lists namespaces. (started)
 
 ## Hardware Management
