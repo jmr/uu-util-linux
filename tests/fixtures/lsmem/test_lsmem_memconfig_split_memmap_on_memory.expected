@@ -1,0 +1,5 @@
+RANGE                                 SIZE   STATE REMOVABLE BLOCK
+0x0000000000000000-0x000000001fffffff 512M  online       yes   0-3
+0x0000000020000000-0x0000000037ffffff 384M  online       yes   4-6
+0x0000000038000000-0x000000004fffffff 384M offline             7-9
+0x0000000050000000-0x000000005fffffff 256M offline           10-11

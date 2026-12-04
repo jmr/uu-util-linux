@@ -96,6 +96,50 @@ impl TestSysMemory {
             None => std::fs::remove_file(block_dir.join(name)).unwrap(),
         }
     }
+
+    /// Builds a fake s390-style system with `/sys/firmware/memory`.
+    ///
+    /// | block | config | memmap_on_memory | state   |
+    /// |-------|--------|------------------|---------|
+    /// | 0-3   | 1      | 0                | online  |
+    /// | 4-5   | 1      | 1                | online  |
+    /// | 6     | 1      | 1                | offline |
+    /// | 7-9   | 0      | 0                | -       |
+    /// | 10-11 | 0      | 1                | -       |
+    fn new_with_memconfig() -> Self {
+        let sysroot = tempfile::tempdir().unwrap();
+        let sysmem = sysmem_dir(sysroot.path());
+        let sysmemconfig = sysroot.path().join("sys").join("firmware").join("memory");
+        write_file_content(&sysmem, "block_size_bytes", "8000000\n");
+
+        for i in 0..=11 {
+            let (config, memmap_on_memory) = match i {
+                0..=3 => ("1\n", "0\n"),
+                4..=6 => ("1\n", "1\n"),
+                7..=9 => ("0\n", "0\n"),
+                _ => ("0\n", "1\n"),
+            };
+            let config_dir = sysmemconfig.join(format!("memory{i}"));
+            write_file_content(&config_dir, "config", config);
+            write_file_content(&config_dir, "memmap_on_memory", memmap_on_memory);
+
+            if config == "0\n" {
+                continue;
+            }
+            let block_dir = sysmem.join(format!("memory{i}"));
+            write_file_content(&block_dir, "removable", "1\n");
+            let (state, valid_zones) = match i {
+                6 => ("offline\n", "Normal Movable\n"),
+                _ => ("online\n", "Normal\n"),
+            };
+            write_file_content(&block_dir, "state", state);
+            write_file_content(&block_dir, "valid_zones", valid_zones);
+            let node_dir = block_dir.join("node0");
+            write_file_content(&node_dir, ".gitkeep", "");
+        }
+
+        TestSysMemory { sysroot }
+    }
 }
 
 fn sysroot_test_with_args(test_root: &TestSysMemory, expected_output: &str, args: &[&str]) {
@@ -107,6 +151,17 @@ fn sysroot_test_with_args(test_root: &TestSysMemory, expected_output: &str, args
     cmd.succeeds()
         .no_stderr()
         .stdout_is_templated_fixture(expected_output, &[("\r\n", "\n")]);
+}
+
+fn sysroot_stdout_with_args(test_root: &TestSysMemory, args: &[&str]) -> String {
+    new_ucmd!()
+        .arg("-s")
+        .arg(test_root.sysroot.path())
+        .args(args)
+        .succeeds()
+        .no_stderr()
+        .stdout_str()
+        .to_string()
 }
 
 #[test]
@@ -284,6 +339,191 @@ fn test_json_noheadings() {
         &test_root,
         "test_lsmem_json_noheadings.expected",
         &["-J", "-n"],
+    );
+}
+
+#[test]
+fn test_memconfig_columns_omitted_without_memconfig() {
+    // Requested memconfig columns are silently dropped without memconfig.
+    let test_root = TestSysMemory::new();
+    sysroot_test_with_args(
+        &test_root,
+        "test_lsmem_columns_table.expected",
+        &["-o", "block,configured,size,memmap-on-memory"],
+    );
+}
+
+#[test]
+fn test_memconfig_columns_table() {
+    // Without --split, ranges are split by the output columns only, so blocks
+    // 4-6 are merged despite their different states.
+    let test_root = TestSysMemory::new_with_memconfig();
+    sysroot_test_with_args(
+        &test_root,
+        "test_lsmem_memconfig_columns_table.expected",
+        &["-o", "RANGE,CONFIGURED,MEMMAP-ON-MEMORY", "--summary=never"],
+    );
+}
+
+#[test]
+fn test_memconfig_json() {
+    let test_root = TestSysMemory::new_with_memconfig();
+    sysroot_test_with_args(
+        &test_root,
+        "test_lsmem_memconfig_json.expected",
+        &["-J", "-o", "range,state,block,configured,memmap-on-memory"],
+    );
+}
+
+#[test]
+fn test_memconfig_json_output_all() {
+    // Unconfigured blocks have no zones (null) and aren't online (removable: false).
+    let test_root = TestSysMemory::new_with_memconfig();
+    sysroot_test_with_args(
+        &test_root,
+        "test_lsmem_memconfig_json_output_all.expected",
+        &["-J", "--output-all"],
+    );
+}
+
+#[test]
+fn test_memconfig_configured_block_without_directory() {
+    // util-linux fails if it needs to look for the node of a configured block
+    // without a sysmem directory, but shows defaults when nodes are absent.
+    let test_root = TestSysMemory::new_with_memconfig();
+    std::fs::remove_dir_all(test_root.block_dir(2)).unwrap();
+    new_ucmd!()
+        .arg("-s")
+        .arg(test_root.sysroot.path())
+        .fails()
+        .code_is(1)
+        .no_stdout()
+        .stderr_is("lsmem: Failed to open memory2: No such file or directory\n");
+
+    for i in [0, 1, 3, 4, 5, 6] {
+        std::fs::remove_dir_all(test_root.block_dir(i).join("node0")).unwrap();
+    }
+    new_ucmd!()
+        .arg("-s")
+        .arg(test_root.sysroot.path())
+        .args(&["-o", "BLOCK,STATE,REMOVABLE,NODE,ZONES", "--summary=never"])
+        .succeeds()
+        .no_stderr()
+        .stdout_is(concat!(
+            "BLOCK   STATE REMOVABLE NODE          ZONES\n",
+            "  0-1  online       yes              Normal\n",
+            "    2 offline                \n",
+            "  3-5  online       yes              Normal\n",
+            "    6 offline                Normal/Movable\n",
+            " 7-11 offline                \n",
+        ));
+}
+
+#[test]
+fn test_memconfig_only_memconfig_columns_without_memconfig() {
+    // Without any remaining column, no table (not even a header) is printed.
+    let test_root = TestSysMemory::new();
+    for args in [
+        &["-o", "configured", "--summary=never"][..],
+        &["-o", "configured,memmap-on-memory", "-J"],
+        &["-o", "configured", "-P"],
+        &["-o", "memmap-on-memory", "-r"],
+    ] {
+        assert_eq!(sysroot_stdout_with_args(&test_root, args), "", "{args:?}");
+    }
+}
+
+#[test]
+fn test_memconfig_output_all() {
+    let test_root = TestSysMemory::new_with_memconfig();
+    sysroot_test_with_args(
+        &test_root,
+        "test_lsmem_memconfig_output_all.expected",
+        &["--output-all", "--summary=never"],
+    );
+}
+
+#[test]
+fn test_memconfig_output_all_append() {
+    let test_root = TestSysMemory::new_with_memconfig();
+    new_ucmd!()
+        .arg("-s")
+        .arg(test_root.sysroot.path())
+        .args(&["--output-all", "-o", "+NODE", "-r"])
+        .succeeds()
+        .no_stderr()
+        .stdout_is(concat!(
+            "RANGE SIZE STATE REMOVABLE BLOCK NODE ZONES CONFIGURED MEMMAP-ON-MEMORY NODE\n",
+            "0x0000000000000000-0x000000001fffffff 512M online yes 0-3 0 Normal yes no 0\n",
+            "0x0000000020000000-0x000000002fffffff 256M online yes 4-5 0 Normal yes yes 0\n",
+            "0x0000000030000000-0x0000000037ffffff 128M offline  6 0 Normal/Movable yes yes 0\n",
+            "0x0000000038000000-0x000000004fffffff 384M offline  7-9 0  no no 0\n",
+            "0x0000000050000000-0x000000005fffffff 256M offline  10-11 0  no yes 0\n",
+        ));
+}
+
+#[test]
+fn test_memconfig_output_all_without_memconfig() {
+    let test_root = TestSysMemory::new();
+    assert_eq!(
+        sysroot_stdout_with_args(&test_root, &["--output-all"]),
+        sysroot_stdout_with_args(
+            &test_root,
+            &["-o", "range,size,state,removable,block,node,zones"]
+        ),
+    );
+}
+
+#[test]
+fn test_memconfig_split_configured() {
+    let test_root = TestSysMemory::new_with_memconfig();
+    sysroot_test_with_args(
+        &test_root,
+        "test_lsmem_memconfig_split_configured.expected",
+        &["-S", "configured", "--summary=never"],
+    );
+}
+
+#[test]
+fn test_memconfig_split_memmap_on_memory() {
+    let test_root = TestSysMemory::new_with_memconfig();
+    sysroot_test_with_args(
+        &test_root,
+        "test_lsmem_memconfig_split_memmap_on_memory.expected",
+        &["-S", "memmap-on-memory", "--summary=never"],
+    );
+}
+
+#[test]
+fn test_memconfig_state_unrecognized() {
+    // With memconfig, blocks without a recognized state are offline.
+    let test_root = TestSysMemory::new_with_memconfig();
+    test_root.set_block_attr(2, "state", Some("unknown\n"));
+    test_root.set_block_attr(3, "state", None);
+    new_ucmd!()
+        .arg("-s")
+        .arg(test_root.sysroot.path())
+        .args(&["-o", "BLOCK,STATE,CONFIGURED", "--summary=never"])
+        .succeeds()
+        .no_stderr()
+        .stdout_is(concat!(
+            "BLOCK   STATE CONFIGURED\n",
+            "  0-1  online        yes\n",
+            "  2-3 offline        yes\n",
+            "  4-5  online        yes\n",
+            "    6 offline        yes\n",
+            " 7-11 offline         no\n",
+        ));
+}
+
+#[test]
+fn test_memconfig_table() {
+    // Unconfigured blocks are listed (as offline) even without a sysmem dir.
+    let test_root = TestSysMemory::new_with_memconfig();
+    sysroot_test_with_args(
+        &test_root,
+        "test_lsmem_memconfig_table.expected",
+        &["--summary=never"],
     );
 }
 

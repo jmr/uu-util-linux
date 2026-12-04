@@ -1,0 +1,5 @@
+RANGE                                 CONFIGURED MEMMAP-ON-MEMORY
+0x0000000000000000-0x000000001fffffff        yes               no
+0x0000000020000000-0x0000000037ffffff        yes              yes
+0x0000000038000000-0x000000004fffffff         no               no
+0x0000000050000000-0x000000005fffffff         no              yes

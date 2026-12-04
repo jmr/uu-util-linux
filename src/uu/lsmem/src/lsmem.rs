@@ -39,10 +39,12 @@ mod options {
 const PATH_NAME_MEMORY: &str = "memory";
 const PATH_NAME_NODE: &str = "node";
 const PATH_SUB_BLOCK_SIZE_BYTES: &str = "block_size_bytes";
+const PATH_SUB_CONFIG: &str = "config";
 const PATH_SUB_MEMMAP_ON_MEMORY: &str = "memmap_on_memory";
 const PATH_SUB_REMOVABLE: &str = "removable";
 const PATH_SUB_STATE: &str = "state";
 const PATH_SUB_VALID_ZONES: &str = "valid_zones";
+const PATH_SYS_MEMCONFIG: &str = "/sys/firmware/memory";
 const PATH_SYS_MEMORY: &str = "/sys/devices/system/memory";
 const PATH_SYS_MEMPARAM: &str = "/sys/module/memory_hotplug/parameters";
 
@@ -80,6 +82,8 @@ enum Column {
     Block,
     Node,
     Zones,
+    Config,
+    MemmapOnMemory,
 }
 
 impl Column {
@@ -91,6 +95,8 @@ impl Column {
         Column::Block,
         Column::Node,
         Column::Zones,
+        Column::Config,
+        Column::MemmapOnMemory,
     ];
 
     fn get_name(self) -> &'static str {
@@ -102,6 +108,8 @@ impl Column {
             Column::Block => "BLOCK",
             Column::Node => "NODE",
             Column::Zones => "ZONES",
+            Column::Config => "CONFIGURED",
+            Column::MemmapOnMemory => "MEMMAP-ON-MEMORY",
         }
     }
 
@@ -131,7 +139,13 @@ impl Column {
             Column::Block => "memory block number or blocks range",
             Column::Node => "numa node of memory",
             Column::Zones => "valid zones for the memory range",
+            Column::Config => "configuration status of the memory range",
+            Column::MemmapOnMemory => "memmap-on-memory status of the memory range",
         }
+    }
+
+    fn is_memconfig(self) -> bool {
+        matches!(self, Column::Config | Column::MemmapOnMemory)
     }
 }
 
@@ -232,6 +246,8 @@ struct MemoryBlock {
     nr_zones: usize,
     zones: [ZoneId; ZoneId::MaxNrZones as usize],
     removable: bool,
+    config: bool,
+    memmap_on_memory: bool,
 }
 
 impl MemoryBlock {
@@ -244,6 +260,8 @@ impl MemoryBlock {
             nr_zones: 0,
             zones: [ZoneId::ZoneUnknown; ZoneId::MaxNrZones as usize],
             removable: false,
+            config: false,
+            memmap_on_memory: false,
         }
     }
 }
@@ -278,6 +296,8 @@ struct TableRow {
     block: String,
     node: String,
     zones: String,
+    config: String,
+    memmap_on_memory: String,
 }
 
 impl TableRow {
@@ -290,6 +310,8 @@ impl TableRow {
             Column::Block => &self.block,
             Column::Node => &self.node,
             Column::Zones => &self.zones,
+            Column::Config => &self.config,
+            Column::MemmapOnMemory => &self.memmap_on_memory,
         }
     }
 }
@@ -307,14 +329,21 @@ struct Options {
     split_by_removable: bool,
     split_by_state: bool,
     split_by_zones: bool,
+    split_by_config: bool,
+    split_by_memmap_on_memory: bool,
     /// Default to PATH_SYS_MEMORY, but a prefix can be prepended
     sysmem: String,
     /// Default to PATH_SYS_MEMPARAM, but a prefix can be prepended
     sysmemparam: String,
+    /// Default to PATH_SYS_MEMCONFIG, but a prefix can be prepended
+    sysmemconfig: String,
 
     // Set by read_info
     have_nodes: bool,
     have_zones: bool,
+
+    // Set in uumain before reading block information
+    have_memconfig: bool,
 
     // Computed from flags above
     want_summary: bool,
@@ -343,11 +372,15 @@ impl Options {
             split_by_removable: false,
             split_by_state: false,
             split_by_zones: false,
+            split_by_config: false,
+            split_by_memmap_on_memory: false,
             sysmem: Path::new(PATH_SYS_MEMORY).display().to_string(),
             sysmemparam: Path::new(PATH_SYS_MEMPARAM).display().to_string(),
+            sysmemconfig: Path::new(PATH_SYS_MEMCONFIG).display().to_string(),
 
             have_nodes: false,
             have_zones: false,
+            have_memconfig: false,
 
             want_summary: true, // default true
             want_table: true,   // default true
@@ -387,7 +420,17 @@ fn read_info(lsmem: &mut Lsmem, opts: &mut Options) -> Result<(), LsmemError> {
         }
     }
 
-    for (index, path) in &dirs {
+    // PATH_SYS_MEMCONFIG (s390) also lists unconfigured standby blocks.
+    let block_dirs = if opts.have_memconfig {
+        get_block_paths(Path::new(&opts.sysmemconfig))?
+            .into_iter()
+            .map(|(index, _)| (index, sysmem.join(format!("{PATH_NAME_MEMORY}{index}"))))
+            .collect()
+    } else {
+        dirs
+    };
+
+    for (index, path) in &block_dirs {
         let blk = memory_block_read_attrs(opts, path, *index)?;
         if blk.state == MemoryState::Online {
             lsmem.mem_online += lsmem.block_size;
@@ -450,6 +493,12 @@ fn is_mergeable(curr_block: &MemoryBlock, opts: &Options, blk: &MemoryBlock) -> 
             }
         }
     }
+    if opts.split_by_config && curr_block.config != blk.config {
+        return false;
+    }
+    if opts.split_by_memmap_on_memory && curr_block.memmap_on_memory != blk.memmap_on_memory {
+        return false;
+    }
     true
 }
 
@@ -493,6 +542,20 @@ fn memory_block_read_attrs(
     blk.count = 1;
     blk.state = MemoryState::Unknown;
     blk.index = index;
+
+    if opts.have_memconfig {
+        let memconfig_path =
+            Path::new(&opts.sysmemconfig).join(format!("{PATH_NAME_MEMORY}{index}"));
+        blk.config = read_optional_i32(&memconfig_path.join(PATH_SUB_CONFIG)) == Some(1);
+        blk.memmap_on_memory =
+            read_optional_i32(&memconfig_path.join(PATH_SUB_MEMMAP_ON_MEMORY)) == Some(1);
+        // util-linux defaults memconfig blocks to offline; unconfigured blocks
+        // have no PATH_SYS_MEMORY directory and keep their zeroed attributes.
+        blk.state = MemoryState::Offline;
+        if !blk.config {
+            return Ok(blk);
+        }
+    }
 
     // util-linux treats missing or unparsable removable files as non-removable.
     blk.removable = read_optional_i32(&path.join(PATH_SUB_REMOVABLE)) == Some(1);
@@ -580,6 +643,12 @@ fn create_table_rows(lsmem: &Lsmem, opts: &Options) -> Vec<TableRow> {
                 .map(|zone| zone.to_string())
                 .collect::<Vec<String>>()
                 .join("/");
+        }
+
+        // Configured and memmap-on-memory
+        if opts.have_memconfig {
+            row.config = if blk.config { "yes" } else { "no" }.to_string();
+            row.memmap_on_memory = if blk.memmap_on_memory { "yes" } else { "no" }.to_string();
         }
 
         table_rows.push(row);
@@ -850,6 +919,8 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     opts.split_by_removable = split_columns.contains(&Column::Removable);
     opts.split_by_state = split_columns.contains(&Column::State);
     opts.split_by_zones = split_columns.contains(&Column::Zones);
+    opts.split_by_config = split_columns.contains(&Column::Config);
+    opts.split_by_memmap_on_memory = split_columns.contains(&Column::MemmapOnMemory);
 
     if opts.json || opts.pairs || opts.raw {
         opts.want_summary = false;
@@ -865,11 +936,22 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     if let Some(sysroot) = matches.get_one::<String>(options::SYSROOT) {
         opts.sysmem = prepend_sysroot(sysroot, &opts.sysmem);
         opts.sysmemparam = prepend_sysroot(sysroot, &opts.sysmemparam);
+        opts.sysmemconfig = prepend_sysroot(sysroot, &opts.sysmemconfig);
+    }
+
+    // Match util-linux: memconfig is available iff memory0 exists under sysmemconfig.
+    opts.have_memconfig = Path::new(&opts.sysmemconfig)
+        .join(format!("{PATH_NAME_MEMORY}0"))
+        .exists();
+    // Drop memconfig columns when unavailable (after deriving split policy, as in util-linux).
+    if !opts.have_memconfig {
+        opts.columns.retain(|column| !column.is_memconfig());
     }
 
     read_info(&mut lsmem, &mut opts)?;
 
-    if opts.want_table {
+    // libsmartcols prints nothing when all requested columns were dropped.
+    if opts.want_table && !opts.columns.is_empty() {
         if opts.json {
             print_json(&lsmem, &opts);
         } else if opts.pairs {
@@ -993,7 +1075,7 @@ pub fn uu_app() -> Command {
             "Available output columns:\n{}",
             Column::ALL
                 .iter()
-                .map(|col| format!("{:>11}  {}", col.get_name(), col.get_help()))
+                .map(|col| format!(" {:>10}  {}", col.get_name(), col.get_help()))
                 .collect::<Vec<_>>()
                 .join("\n")
         ))
