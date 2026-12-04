@@ -9,6 +9,7 @@ use clap::builder::{EnumValueParser, PossibleValue, PossibleValuesParser};
 use clap::{crate_version, Command, ValueEnum};
 use clap::{Arg, ArgAction};
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf, MAIN_SEPARATOR};
@@ -632,34 +633,52 @@ fn print_table(lsmem: &Lsmem, opts: &Options) {
     }
 }
 
+/// Converts a cell to the JSON type util-linux assigns to its column.
+fn json_value(column: Column, value: &str, opts: &Options) -> serde_json::Value {
+    use serde_json::Value;
+    match column {
+        // libsmartcols prints booleans as false if empty or starting with '0'/'N'/'n'.
+        Column::Removable => Value::Bool(value == "yes"),
+        // libsmartcols prints empty string and number cells as null.
+        _ if value.is_empty() => Value::Null,
+        Column::Size if opts.bytes => json_number(value),
+        Column::Node => json_number(value),
+        _ => Value::String(value.to_owned()),
+    }
+}
+
+fn json_number(value: &str) -> serde_json::Value {
+    match value.parse::<serde_json::Number>() {
+        Ok(number) => serde_json::Value::Number(number),
+        Err(_) => serde_json::Value::String(value.to_owned()),
+    }
+}
+
+/// Prints the table in libsmartcols's pretty JSON layout (3-space indent, "},{" between objects).
 fn print_json(lsmem: &Lsmem, opts: &Options) {
     let table_rows = create_table_rows(lsmem, opts);
-    let mut memory_records = Vec::new();
-
-    for row in table_rows {
-        let mut record = serde_json::Map::new();
-        for &column in &opts.columns {
-            record.insert(
-                column.get_name().to_lowercase(),
-                if column == Column::Size && opts.bytes {
-                    serde_json::Value::Number(row.get_value(column).parse().unwrap())
-                } else {
-                    serde_json::Value::String(row.get_value(column).to_owned())
-                },
-            );
-        }
-        memory_records.push(serde_json::Value::Object(record));
+    if table_rows.is_empty() {
+        println!("{{\n   \"memory\": []\n}}");
+        return;
     }
 
-    let table_json = serde_json::json!({ "memory": memory_records });
-
-    let mut table_json_string = serde_json::to_string_pretty(&table_json)
-        .unwrap()
-        .replace("  ", "   ") // Ident 3 spaces
-        .replace("},\n      {", "},{"); // Remove newlines between '}, {'
-    table_json_string = table_json_string.replace("\"yes\"", "true");
-    table_json_string = table_json_string.replace("\"no\"", "false");
-    println!("{table_json_string}");
+    let mut out = String::from("{\n   \"memory\": [\n      {");
+    for (i, row) in table_rows.iter().enumerate() {
+        if i > 0 {
+            out.push_str("\n      },{");
+        }
+        for (j, &column) in opts.columns.iter().enumerate() {
+            let value = json_value(column, row.get_value(column), opts);
+            out.push_str(if j == 0 { "\n" } else { ",\n" });
+            let _ = write!(
+                out,
+                "         \"{}\": {value}",
+                column.get_name().to_ascii_lowercase()
+            );
+        }
+    }
+    out.push_str("\n      }\n   ]\n}");
+    println!("{out}");
 }
 
 fn print_pairs(lsmem: &Lsmem, opts: &Options) {
