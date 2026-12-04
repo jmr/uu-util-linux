@@ -80,34 +80,17 @@ enum Column {
     Zones,
 }
 
-impl ValueEnum for Column {
-    fn value_variants<'a>() -> &'a [Self] {
-        &[
-            Column::Range,
-            Column::Size,
-            Column::State,
-            Column::Removable,
-            Column::Block,
-            Column::Node,
-            Column::Zones,
-        ]
-    }
-
-    fn to_possible_value(&self) -> Option<PossibleValue> {
-        Some(PossibleValue::new(self.get_name()))
-    }
-}
-
-/// Default columns to display if none are explicitly specified.
-const DEFAULT_COLUMNS: &[Column] = &[
-    Column::Range,
-    Column::Size,
-    Column::State,
-    Column::Removable,
-    Column::Block,
-];
-
 impl Column {
+    const ALL: &[Self] = &[
+        Column::Range,
+        Column::Size,
+        Column::State,
+        Column::Removable,
+        Column::Block,
+        Column::Node,
+        Column::Zones,
+    ];
+
     fn get_name(self) -> &'static str {
         match self {
             Column::Range => "RANGE",
@@ -144,6 +127,15 @@ impl Column {
         }
     }
 }
+
+/// Default columns to display if none are explicitly specified.
+const DEFAULT_COLUMNS: &[Column] = &[
+    Column::Range,
+    Column::Size,
+    Column::State,
+    Column::Removable,
+    Column::Block,
+];
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum ZoneId {
@@ -754,11 +746,23 @@ fn parse_split_columns(split: &str) -> Result<Vec<Column>, LsmemError> {
         return Ok(Vec::new());
     }
     // util-linux ignores a leading '+' here because there are no default split columns.
-    let list = split.strip_prefix('+').unwrap_or(split);
+    parse_columns(split.strip_prefix('+').unwrap_or(split))
+}
+
+/// Parses `--output`: replaces `base_columns`, or appends to them when prefixed with '+'.
+fn parse_output_columns(output: &str, base_columns: &[Column]) -> Result<Vec<Column>, LsmemError> {
+    match output.strip_prefix('+') {
+        Some(list) => Ok([base_columns, &parse_columns(list)?].concat()),
+        None => parse_columns(output),
+    }
+}
+
+/// Parses a comma-separated list of case-insensitive column names.
+fn parse_columns(list: &str) -> Result<Vec<Column>, LsmemError> {
     let mut columns = Vec::new();
     let mut offset = 0;
     for name in list.split(',') {
-        let Some(&column) = Column::value_variants()
+        let Some(&column) = Column::ALL
             .iter()
             .find(|column| column.get_name().eq_ignore_ascii_case(name))
         else {
@@ -784,21 +788,16 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     opts.json = matches.get_flag(options::JSON);
     opts.pairs = matches.get_flag(options::PAIRS);
     opts.raw = matches.get_flag(options::RAW);
-    opts.columns = matches
-        .get_many::<Column>(options::OUTPUT)
-        .unwrap_or_default()
-        .map(|c| c.to_owned())
-        .collect::<Vec<Column>>();
-
-    // Only respect --output-all if no column list were provided.
-    // --output takes priority over --output-all.
-    if opts.columns.is_empty() {
-        if matches.get_flag(options::OUTPUT_ALL) {
-            opts.columns = Column::value_variants().to_vec();
-        } else {
-            opts.columns = DEFAULT_COLUMNS.to_vec();
-        }
-    }
+    // --output-all sets the base list that --output replaces or appends to.
+    let base_columns = if matches.get_flag(options::OUTPUT_ALL) {
+        Column::ALL
+    } else {
+        DEFAULT_COLUMNS
+    };
+    opts.columns = match matches.get_one::<String>(options::OUTPUT) {
+        Some(output) => parse_output_columns(output, base_columns)?,
+        None => base_columns.to_vec(),
+    };
 
     let split_columns = match matches.get_one::<String>(options::SPLIT) {
         Some(split) => parse_split_columns(split)?,
@@ -907,11 +906,8 @@ pub fn uu_app() -> Command {
                 .short('o')
                 .long("output")
                 .help("output columns")
-                .ignore_case(true)
                 .action(ArgAction::Set)
-                .value_name("list")
-                .value_delimiter(',')
-                .value_parser(EnumValueParser::<Column>::new()),
+                .value_name("list"),
         )
         .arg(
             Arg::new(options::OUTPUT_ALL)
@@ -959,7 +955,7 @@ pub fn uu_app() -> Command {
         )
         .after_help(format!(
             "Available output columns:\n{}",
-            Column::value_variants()
+            Column::ALL
                 .iter()
                 .map(|col| format!("{:>11}  {}", col.get_name(), col.get_help()))
                 .collect::<Vec<_>>()

@@ -361,6 +361,56 @@ fn test_node_dangling_symlink() {
 }
 
 #[test]
+fn test_output_append() {
+    // A list starting with '+' is appended to the default columns.
+    let test_root = TestSysMemory::new();
+    new_ucmd!()
+        .arg("-s")
+        .arg(test_root.sysroot.path())
+        .args(&["-o", "+node,zones", "-r"])
+        .succeeds()
+        .no_stderr()
+        .stdout_is(concat!(
+            "RANGE SIZE STATE REMOVABLE BLOCK NODE ZONES\n",
+            "0x0000000000000000-0x0000000007ffffff 128M online yes 0 0 None\n",
+            "0x0000000008000000-0x0000000037ffffff 768M online yes 1-6 0 DMA32\n",
+            "0x0000000100000000-0x00000004afffffff 14.8G online yes 32-149 0 Normal\n",
+        ));
+}
+
+#[test]
+fn test_output_all_append() {
+    // With --output-all, a list starting with '+' is appended to all columns.
+    let test_root = TestSysMemory::new();
+    new_ucmd!()
+        .arg("-s")
+        .arg(test_root.sysroot.path())
+        .args(&["--output-all", "-o", "+NODE", "-r"])
+        .succeeds()
+        .no_stderr()
+        .stdout_is(concat!(
+            "RANGE SIZE STATE REMOVABLE BLOCK NODE ZONES NODE\n",
+            "0x0000000000000000-0x0000000007ffffff 128M online yes 0 0 None 0\n",
+            "0x0000000008000000-0x0000000037ffffff 768M online yes 1-6 0 DMA32 0\n",
+            "0x0000000100000000-0x00000004afffffff 14.8G online yes 32-149 0 Normal 0\n",
+        ));
+}
+
+#[test]
+fn test_output_unknown_column() {
+    // util-linux reports the rest of the list starting at the unknown column.
+    let test_root = TestSysMemory::new();
+    new_ucmd!()
+        .arg("-s")
+        .arg(test_root.sysroot.path())
+        .args(&["-o", "foo,RANGE"])
+        .fails()
+        .code_is(1)
+        .no_stdout()
+        .stderr_is("lsmem: unknown column: foo,RANGE\n");
+}
+
+#[test]
 fn test_pairs() {
     let test_root = TestSysMemory::new();
     sysroot_test_with_args(&test_root, "test_lsmem_pairs.expected", &["-P"]);
