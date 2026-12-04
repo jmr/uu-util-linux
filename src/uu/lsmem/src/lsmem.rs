@@ -606,30 +606,41 @@ fn print_table(lsmem: &Lsmem, opts: &Options) {
         }
     }
 
+    let last_col = opts.columns.len().saturating_sub(1);
     if !opts.noheadings {
-        let mut column_names = vec![];
-        for (i, &column) in opts.columns.iter().enumerate() {
-            let formatted = if column.get_float_right() {
-                format!("{:>width$}", column.get_name(), width = col_widths[i])
-            } else {
-                format!("{:<width$}", column.get_name(), width = col_widths[i])
-            };
-            column_names.push(formatted);
-        }
+        let column_names = opts
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, &column)| {
+                format_cell(column, i == last_col, column.get_name(), col_widths[i])
+            })
+            .collect::<Vec<_>>();
         println!("{}", column_names.join(" "));
     }
 
     for row in table_rows {
-        let mut column_values = vec![];
-        for (i, &column) in opts.columns.iter().enumerate() {
-            let formatted = if column.get_float_right() {
-                format!("{:>width$}", row.get_value(column), width = col_widths[i])
-            } else {
-                format!("{:<width$}", row.get_value(column), width = col_widths[i])
-            };
-            column_values.push(formatted);
-        }
+        let column_values = opts
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, &column)| {
+                format_cell(column, i == last_col, row.get_value(column), col_widths[i])
+            })
+            .collect::<Vec<_>>();
         println!("{}", column_values.join(" "));
+    }
+}
+
+/// Pads a table cell to `width` like libsmartcols does.
+fn format_cell(column: Column, is_last: bool, value: &str, width: usize) -> String {
+    // libsmartcols omits padding on a left-aligned or empty last cell.
+    if is_last && (value.is_empty() || !column.get_float_right()) {
+        value.to_string()
+    } else if column.get_float_right() {
+        format!("{value:>width$}")
+    } else {
+        format!("{value:<width$}")
     }
 }
 
