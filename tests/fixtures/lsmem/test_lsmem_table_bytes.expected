@@ -5,3 +5,4 @@ RANGE                                        SIZE  STATE REMOVABLE  BLOCK
 Memory block size:                     134217728
 Total online memory:                 16777216000
 Total offline memory:                          0
+Memmap on memory parameter:                   no

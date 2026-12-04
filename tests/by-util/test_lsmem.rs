@@ -39,6 +39,7 @@ struct TestSysMemory {
 /// /sys/devices/system/memory/memoryXX/state
 /// /sys/devices/system/memory/memoryXX/valid_zones
 /// /sys/devices/system/memory/memoryXX/node0/ (folder)
+/// /sys/module/memory_hotplug/parameters/memmap_on_memory
 ///
 /// And removes it automatically after the reference is dropped.
 impl TestSysMemory {
@@ -61,7 +62,24 @@ impl TestSysMemory {
             write_file_content(&node_dir, ".gitkeep", "");
         }
 
-        TestSysMemory { sysroot }
+        let test_root = TestSysMemory { sysroot };
+        test_root.set_memmap_on_memory(Some("N\n"));
+        test_root
+    }
+
+    /// Writes the memmap_on_memory parameter, or removes it if `None`.
+    fn set_memmap_on_memory(&self, content: Option<&str>) {
+        let memparam = self
+            .sysroot
+            .path()
+            .join("sys")
+            .join("module")
+            .join("memory_hotplug")
+            .join("parameters");
+        match content {
+            Some(content) => write_file_content(&memparam, "memmap_on_memory", content),
+            None => std::fs::remove_file(memparam.join("memmap_on_memory")).unwrap(),
+        }
     }
 
     /// Returns the directory of memory block `block`.
@@ -746,6 +764,77 @@ fn test_summary_only() {
         "test_lsmem_summary_only.expected",
         &["--summary=only"],
     );
+}
+
+#[test]
+fn test_summary_memmap_on_memory_yes() {
+    let test_root = TestSysMemory::new();
+    test_root.set_memmap_on_memory(Some("Y\n"));
+    new_ucmd!()
+        .arg("-s")
+        .arg(test_root.sysroot.path())
+        .arg("--summary=only")
+        .succeeds()
+        .no_stderr()
+        .stdout_is(
+            "Memory block size:                128M\n\
+             Total online memory:             15.6G\n\
+             Total offline memory:               0B\n\
+             Memmap on memory parameter:        yes\n",
+        );
+}
+
+#[test]
+fn test_summary_memmap_on_memory_force_bytes() {
+    let test_root = TestSysMemory::new();
+    test_root.set_memmap_on_memory(Some("force\n"));
+    new_ucmd!()
+        .arg("-s")
+        .arg(test_root.sysroot.path())
+        .arg("--summary=only")
+        .arg("-b")
+        .succeeds()
+        .no_stderr()
+        .stdout_is(
+            "Memory block size:                     134217728\n\
+             Total online memory:                 16777216000\n\
+             Total offline memory:                          0\n\
+             Memmap on memory parameter:                force\n",
+        );
+}
+
+#[test]
+fn test_summary_memmap_on_memory_unrecognized() {
+    let test_root = TestSysMemory::new();
+    test_root.set_memmap_on_memory(Some("bogus\n"));
+    new_ucmd!()
+        .arg("-s")
+        .arg(test_root.sysroot.path())
+        .arg("--summary=only")
+        .succeeds()
+        .no_stderr()
+        .stdout_is(
+            "Memory block size:                128M\n\
+             Total online memory:             15.6G\n\
+             Total offline memory:               0B\n",
+        );
+}
+
+#[test]
+fn test_summary_memmap_on_memory_missing() {
+    let test_root = TestSysMemory::new();
+    test_root.set_memmap_on_memory(None);
+    new_ucmd!()
+        .arg("-s")
+        .arg(test_root.sysroot.path())
+        .arg("--summary=only")
+        .succeeds()
+        .no_stderr()
+        .stdout_is(
+            "Memory block size:                128M\n\
+             Total online memory:             15.6G\n\
+             Total offline memory:               0B\n",
+        );
 }
 
 #[test]

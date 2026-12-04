@@ -4,3 +4,4 @@
 Memory block size:                128M
 Total online memory:             15.6G
 Total offline memory:               0B
+Memmap on memory parameter:         no

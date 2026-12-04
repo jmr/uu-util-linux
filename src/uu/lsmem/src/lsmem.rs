@@ -39,10 +39,12 @@ mod options {
 const PATH_NAME_MEMORY: &str = "memory";
 const PATH_NAME_NODE: &str = "node";
 const PATH_SUB_BLOCK_SIZE_BYTES: &str = "block_size_bytes";
+const PATH_SUB_MEMMAP_ON_MEMORY: &str = "memmap_on_memory";
 const PATH_SUB_REMOVABLE: &str = "removable";
 const PATH_SUB_STATE: &str = "state";
 const PATH_SUB_VALID_ZONES: &str = "valid_zones";
 const PATH_SYS_MEMORY: &str = "/sys/devices/system/memory";
+const PATH_SYS_MEMPARAM: &str = "/sys/module/memory_hotplug/parameters";
 
 #[derive(Debug, thiserror::Error)]
 enum LsmemError {
@@ -307,6 +309,8 @@ struct Options {
     split_by_zones: bool,
     /// Default to PATH_SYS_MEMORY, but a prefix can be prepended
     sysmem: String,
+    /// Default to PATH_SYS_MEMPARAM, but a prefix can be prepended
+    sysmemparam: String,
 
     // Set by read_info
     have_nodes: bool,
@@ -340,6 +344,7 @@ impl Options {
             split_by_state: false,
             split_by_zones: false,
             sysmem: Path::new(PATH_SYS_MEMORY).display().to_string(),
+            sysmemparam: Path::new(PATH_SYS_MEMPARAM).display().to_string(),
 
             have_nodes: false,
             have_zones: false,
@@ -732,6 +737,36 @@ fn print_summary(lsmem: &Lsmem, opts: &Options) {
         println!("{:<32} {:>5}", "Total online memory:", mem_online_str);
         println!("{:<32} {:>5}", "Total offline memory:", mem_offline_str);
     }
+
+    if let Some(memmap) = read_memmap_on_memory(opts) {
+        let width = if opts.bytes { 15 } else { 5 };
+        println!("{:<32} {:>width$}", "Memmap on memory parameter:", memmap);
+    }
+}
+
+/// Reads the memory_hotplug module's memmap_on_memory parameter.
+/// Returns None if unreadable or unrecognized; util-linux omits the line then.
+fn read_memmap_on_memory(opts: &Options) -> Option<&'static str> {
+    let content = fs::read(Path::new(&opts.sysmemparam).join(PATH_SUB_MEMMAP_ON_MEMORY)).ok()?;
+    // Kernel prints "Y", "N", or "force"; util-linux compares prefixes (strncmp).
+    if content.starts_with(b"Y") {
+        Some("yes")
+    } else if content.starts_with(b"N") {
+        Some("no")
+    } else if content.starts_with(b"force") {
+        Some("force")
+    } else {
+        None
+    }
+}
+
+fn prepend_sysroot(sysroot: &str, path: &str) -> String {
+    format!(
+        "{}{}{}",
+        sysroot.trim_end_matches(MAIN_SEPARATOR),
+        MAIN_SEPARATOR,
+        path.trim_start_matches(MAIN_SEPARATOR)
+    )
 }
 
 /// Reads an integer attribute, returning None if missing or unparsable.
@@ -828,12 +863,8 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     }
 
     if let Some(sysroot) = matches.get_one::<String>(options::SYSROOT) {
-        opts.sysmem = format!(
-            "{}{}{}",
-            sysroot.trim_end_matches(MAIN_SEPARATOR),
-            MAIN_SEPARATOR,
-            opts.sysmem.trim_start_matches(MAIN_SEPARATOR)
-        );
+        opts.sysmem = prepend_sysroot(sysroot, &opts.sysmem);
+        opts.sysmemparam = prepend_sysroot(sysroot, &opts.sysmemparam);
     }
 
     read_info(&mut lsmem, &mut opts)?;
