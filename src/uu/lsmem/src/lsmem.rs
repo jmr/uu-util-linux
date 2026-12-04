@@ -5,7 +5,7 @@
 
 mod utils;
 
-use clap::builder::{EnumValueParser, PossibleValue, PossibleValuesParser};
+use clap::builder::{EnumValueParser, PossibleValue};
 use clap::{crate_version, Command, ValueEnum};
 use clap::{Arg, ArgAction};
 use std::ffi::OsStr;
@@ -63,6 +63,8 @@ enum LsmemError {
     ReadBlockDir { path: PathBuf, source: UIoError },
     #[error("Failed to open {name}: {source}")]
     OpenBlock { name: String, source: UIoError },
+    #[error("unknown column: {0}")]
+    UnknownColumn(String),
 }
 
 impl UError for LsmemError {}
@@ -103,13 +105,6 @@ const DEFAULT_COLUMNS: &[Column] = &[
     Column::State,
     Column::Removable,
     Column::Block,
-];
-/// Which columns (attributes) are possible to split memory blocks to ranges on.
-const SPLIT_COLUMNS: &[Column] = &[
-    Column::State,
-    Column::Removable,
-    Column::Node,
-    Column::Zones,
 ];
 
 impl Column {
@@ -752,6 +747,31 @@ fn read_optional_string(path: &Path) -> Option<String> {
     Some(fs::read_to_string(path).ok()?.trim().to_string())
 }
 
+/// Parses `--split`: "none" disables splitting; otherwise a comma-separated
+/// list of case-insensitive column names (any valid column is accepted).
+fn parse_split_columns(split: &str) -> Result<Vec<Column>, LsmemError> {
+    if split.eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
+    // util-linux ignores a leading '+' here because there are no default split columns.
+    let list = split.strip_prefix('+').unwrap_or(split);
+    let mut columns = Vec::new();
+    let mut offset = 0;
+    for name in list.split(',') {
+        let Some(&column) = Column::value_variants()
+            .iter()
+            .find(|column| column.get_name().eq_ignore_ascii_case(name))
+        else {
+            // util-linux reports the rest of the list starting at the unknown name.
+            let rest = &list[offset..];
+            return Err(LsmemError::UnknownColumn(rest.to_owned()));
+        };
+        columns.push(column);
+        offset += name.len() + 1;
+    }
+    Ok(columns)
+}
+
 #[uucore::main]
 pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let matches: clap::ArgMatches = uu_app().try_get_matches_from(args)?;
@@ -780,27 +800,17 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         }
     }
 
-    let mut split_columns = matches
-        .get_many::<String>(options::SPLIT)
-        .unwrap_or_default()
-        .map(|c| c.to_uppercase())
-        .collect::<Vec<String>>();
+    let split_columns = match matches.get_one::<String>(options::SPLIT) {
+        Some(split) => parse_split_columns(split)?,
+        // Without --split, util-linux splits by the selected output columns.
+        None => opts.columns.clone(),
+    };
 
-    // This seems like a bug in util-linux, but effectively, if split_columns is empty,
-    // then DEFAULT it to the value of custom columns. Becase "zones" is not one of the
-    // default columns, that means we just happen to not split on it most of the time.
-    if split_columns.is_empty() {
-        split_columns = opts
-            .columns
-            .iter()
-            .map(|c| c.get_name().to_string())
-            .collect();
-    }
-
-    opts.split_by_node = split_columns.contains(&Column::Node.get_name().to_string());
-    opts.split_by_removable = split_columns.contains(&Column::Removable.get_name().to_string());
-    opts.split_by_state = split_columns.contains(&Column::State.get_name().to_string());
-    opts.split_by_zones = split_columns.contains(&Column::Zones.get_name().to_string());
+    // Splitting by any other valid column (e.g. RANGE) has no effect.
+    opts.split_by_node = split_columns.contains(&Column::Node);
+    opts.split_by_removable = split_columns.contains(&Column::Removable);
+    opts.split_by_state = split_columns.contains(&Column::State);
+    opts.split_by_zones = split_columns.contains(&Column::Zones);
 
     if opts.json || opts.pairs || opts.raw {
         opts.want_summary = false;
@@ -923,16 +933,8 @@ pub fn uu_app() -> Command {
                 .long("split")
                 .help("split ranges by specified columns")
                 .conflicts_with(options::ALL)
-                .ignore_case(true)
                 .action(ArgAction::Set)
-                .value_name("list")
-                .value_delimiter(',')
-                .value_parser(PossibleValuesParser::new(
-                    SPLIT_COLUMNS
-                        .iter()
-                        .map(|col| col.to_possible_value().unwrap())
-                        .collect::<Vec<_>>(),
-                )),
+                .value_name("list"),
         )
         .arg(
             Arg::new(options::SYSROOT)
